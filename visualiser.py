@@ -6,6 +6,8 @@ import queue
 import csv
 import json
 import os
+from pathlib import Path
+import watchman
 import statistics
 from datetime import datetime
 from tkinter import filedialog, messagebox
@@ -51,6 +53,7 @@ class DroneVisualizer:
         self.found_sar = set()
         self.found_cp = set()
         self.mcts_plans = {}
+        self.plan_origins = {}
         self.best_full_plans = {}
         self.sparse_plans = {}
         self.astar_plans = {}
@@ -161,7 +164,7 @@ class DroneVisualizer:
 
         tk.Label(mission_frame, text="|").grid(row=0, column=12, padx=4)
 
-        # New Rollout Visualization Checkboxes
+        # Rollout Visualization Checkboxes
         self.show_best_path = tk.BooleanVar(value=False)
         self.best_path_cb = tk.Checkbutton(
             mission_frame, text="Best Path (10)", variable=self.show_best_path,
@@ -175,6 +178,51 @@ class DroneVisualizer:
             command=self.draw_grid, font=("Arial", 9, "bold"), fg="#6d28d9"
         )
         self.all_paths_cb.grid(row=0, column=14, padx=4)
+
+        # --- Third Control Panel (Row 2: Decentralized Communication Controls) ---
+        comm_frame = tk.Frame(root)
+        comm_frame.pack(pady=3)
+
+        tk.Label(comm_frame, text="Comm:", font=("Arial", 10, "bold"), fg="#0f766e").grid(row=0, column=0, padx=(4, 4))
+        self.comm_mode_var = tk.StringVar(value="100")
+        for idx, pct in enumerate(["100", "75", "50", "25", "0"], start=1):
+            tk.Radiobutton(
+                comm_frame, text=f"{pct}%", variable=self.comm_mode_var, value=pct,
+                command=self._on_comm_mode_change
+            ).grid(row=0, column=idx, padx=2)
+
+        tk.Label(comm_frame, text="|").grid(row=0, column=6, padx=6)
+
+        self.use_comm_radius = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            comm_frame, text="Radius", variable=self.use_comm_radius,
+            command=self._on_comm_mode_change, font=("Arial", 9, "bold"), fg="#0f766e"
+        ).grid(row=0, column=7, padx=2)
+
+        tk.Label(comm_frame, text="Range (tiles):").grid(row=0, column=8, padx=(4, 2))
+        self.comm_radius_input = tk.Entry(comm_frame, width=6)
+        self.comm_radius_input.insert(0, "6.0")
+        self.comm_radius_input.grid(row=0, column=9, padx=2)
+
+        self.between_steps = tk.BooleanVar(value=True)
+        self.negotiation_exchanges = tk.StringVar(value="0")
+        tk.Checkbutton(comm_frame, text="Between steps", variable=self.between_steps).grid(row=1, column=0, columnspan=3)
+        tk.Label(comm_frame, text="Exchanges during MCTS (0-9)").grid(
+            row=1, column=3, columnspan=4
+        )
+
+        validate_count = comm_frame.register(
+            lambda text: text == "" or text in "0123456789" and len(text) == 1
+        )
+        tk.Entry(
+            comm_frame,
+            width=4,
+            textvariable=self.negotiation_exchanges,
+            validate="key",
+            validatecommand=(validate_count, "%P"),
+        ).grid(row=1, column=7, padx=2, sticky="w")
+        self.comm_controls = [widget for widget in comm_frame.winfo_children()
+                              if isinstance(widget, (tk.Checkbutton, tk.Radiobutton, tk.Entry))]
 
         benchmark_frame = tk.Frame(root)
         benchmark_frame.pack(pady=4)
@@ -196,6 +244,10 @@ class DroneVisualizer:
         self.reset_map_btn.grid(row=0, column=7, padx=3)
         self.batch_btn = tk.Button(benchmark_frame, text="Run Batch", command=self.run_batch)
         self.batch_btn.grid(row=0, column=8, padx=3)
+        self.watchman_btn = tk.Button(benchmark_frame, text="Full-map Watchman",
+                                     command=self.run_watchman)
+        self.watchman_btn.grid(row=0, column=9, padx=3)
+        self.watchman_busy = False
         self.benchmark_status = tk.Label(root, text="Ready")
         self.benchmark_status.pack()
 
@@ -206,6 +258,21 @@ class DroneVisualizer:
 
         self.apply_new_size()
 
+    def get_negotiation_exchanges(self):
+        return int(self.negotiation_exchanges.get() or "0")
+
+    def _on_comm_mode_change(self):
+        mode, radius = self.get_comm_settings()
+        self.benchmark_status.config(text=f"Comm: {mode}" + (f" (r={radius} tiles)" if mode == "RADIUS" else "%"))
+
+    def get_comm_settings(self):
+        mode = "RADIUS" if self.use_comm_radius.get() else self.comm_mode_var.get()
+        try:
+            radius = max(0.0, float(self.comm_radius_input.get()))
+        except ValueError:
+            radius = 6.0
+        return mode, radius
+
     def reset_runtime_state(self):
         self.visit_counts = [[0 for _ in range(self.width)] for _ in range(self.height)]
         self.explored = [[False for _ in range(self.width)] for _ in range(self.height)]
@@ -214,6 +281,7 @@ class DroneVisualizer:
         self.found_sar = set()
         self.found_cp = set()
         self.mcts_plans = {}
+        self.plan_origins = {}
         self.best_full_plans = {}
         self.sparse_plans = {}
         self.astar_plans = {}
@@ -223,7 +291,9 @@ class DroneVisualizer:
         self.last_run_heatmap = []
 
     def set_benchmark_controls(self, state):
-        for button in (self.save_map_btn, self.load_map_btn, self.reset_map_btn, self.batch_btn):
+        for widget in self.comm_controls:
+            widget.configure(state=state)
+        for button in (self.save_map_btn, self.load_map_btn, self.reset_map_btn, self.batch_btn, self.watchman_btn):
             button.config(state=state)
 
     def save_map(self):
@@ -232,6 +302,7 @@ class DroneVisualizer:
         path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON Maps", "*.json")])
         if not path:
             return
+        comm_mode, comm_radius = self.get_comm_settings()
         data = {
             "name": os.path.splitext(os.path.basename(path))[0],
             "width": self.width, "height": self.height, "grid": self.grid,
@@ -240,6 +311,8 @@ class DroneVisualizer:
             "sar_enabled": self.sar_enabled.get(), "sar_rtl": self.sar_rtl.get(),
             "cp_enabled": self.cp_enabled.get(), "cp_coords": self.cp_coords.get(),
             "cp_rtl": self.cp_rtl.get(),
+            "comm_mode": comm_mode, "comm_radius": comm_radius,
+            "between_steps": int(self.between_steps.get()), "negotiation_exchanges": self.get_negotiation_exchanges(),
         }
         with open(path, "w", encoding="utf-8") as output:
             json.dump(data, output, indent=2)
@@ -269,6 +342,17 @@ class DroneVisualizer:
         self.cp_enabled.set(data.get("cp_enabled", False))
         self.cp_coords.set(data.get("cp_coords", True))
         self.cp_rtl.set(data.get("cp_rtl", True))
+        self.between_steps.set(data.get("between_steps", True))
+        self.negotiation_exchanges.set(data.get("negotiation_exchanges", 0))
+        saved_mode = str(data.get("comm_mode", "100"))
+        if saved_mode == "RADIUS":
+            self.use_comm_radius.set(True)
+        elif saved_mode in ("100", "75", "50", "25", "0"):
+            self.use_comm_radius.set(False)
+            self.comm_mode_var.set(saved_mode)
+        if "comm_radius" in data:
+            self.comm_radius_input.delete(0, tk.END)
+            self.comm_radius_input.insert(0, str(data["comm_radius"]))
         self.current_map_name = data.get("name", os.path.splitext(os.path.basename(path))[0])
         self.calculate_tile_size()
         self.canvas.config(width=self.width * self.tile_size, height=self.height * self.tile_size)
@@ -308,6 +392,7 @@ class DroneVisualizer:
         self.found_sar = set()
         self.found_cp = set()
         self.mcts_plans = {}
+        self.plan_origins = {}
         self.best_full_plans = {}
         self.sparse_plans = {}
         self.astar_plans = {}
@@ -471,7 +556,7 @@ class DroneVisualizer:
                     continue
                 light_col = self.DRONE_LIGHT_COLORS[drone_id % len(self.DRONE_LIGHT_COLORS)]
                 dark_col = self.DRONE_COLORS[drone_id % len(self.DRONE_COLORS)]
-                dx, dy = self.drone_positions[drone_id]
+                dx, dy = self.plan_origins.get(drone_id, self.drone_positions[drone_id])
                 start_cx = dx * self.tile_size + (self.tile_size / 2)
                 start_cy = dy * self.tile_size + (self.tile_size / 2)
 
@@ -500,7 +585,7 @@ class DroneVisualizer:
                 if not full_plan or drone_id >= len(self.drone_positions):
                     continue
                 d_color = self.DRONE_COLORS[drone_id % len(self.DRONE_COLORS)]
-                dx, dy = self.drone_positions[drone_id]
+                dx, dy = self.plan_origins.get(drone_id, self.drone_positions[drone_id])
                 line_points = [
                     dx * self.tile_size + (self.tile_size / 2),
                     dy * self.tile_size + (self.tile_size / 2)
@@ -648,7 +733,7 @@ class DroneVisualizer:
         self.run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         self.root.after(20, self.process_queue)
-        threading.Thread(target=self.run_cpp_brain, daemon=True).start()
+        threading.Thread(target=self.run_cpp_brain, args=(self._build_stdin(),), daemon=True).start()
 
     def is_opaque(self, x, y):
         return self.grid[y][x] in (1, 3)
@@ -709,11 +794,17 @@ class DroneVisualizer:
         if not self.last_run_stats:
             return "No statistics received."
         stats = self.last_run_stats
+        ratio = stats.get("comm_delivery_ratio")
+        delivery = "no attempts" if ratio is None else f"{100 * ratio:.1f}%"
         return (f"Status: {stats.get('status', '?')}\n"
+                f"Comm: {stats.get('comm_mode', '?')} (r={stats.get('comm_radius', '?')}, "
+                f"delivery={delivery})\n"
                 f"Coverage: {stats.get('coverage_pct', 0.0):.2f}%\n"
                 f"Steps: {stats.get('total_steps', 0)}\n"
                 f"Distance: {stats.get('total_swarm_distance', 0.0):.2f}\n"
-                f"Planning: {stats.get('avg_planning_ms', 0.0):.2f} ms/call")
+                f"Planning: {stats.get('avg_planning_ms', 0.0):.2f} ms/negotiation, "
+                f"{stats.get('total_planning_ms', 0.0):.1f} ms total\n"
+                f"Between-step exchanges: {stats.get('between_step_ms', 0.0):.1f} ms total")
 
     def _csv_append(self, filename, fieldnames, row):
         filename = os.path.join(BASE_DIR, filename)
@@ -735,6 +826,7 @@ class DroneVisualizer:
         if not self.save_csv.get() or not self.last_run_stats:
             return
         run_id = self.run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
+        comm_mode, comm_radius = self.get_comm_settings()
         base = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "run_id": run_id, "algorithm": self.algorithm_input.get(),
@@ -742,18 +834,22 @@ class DroneVisualizer:
             "num_drones": len(self.launch_positions), "fov": self.fov_slider.get(),
             "camera_fov": self.camera_fov_slider.get(), "sar_enabled": int(self.sar_enabled.get()),
             "cp_enabled": int(self.cp_enabled.get()), "cp_coords": int(self.cp_coords.get()),
+            "comm_mode": comm_mode, "comm_radius": comm_radius,
+            "between_steps": int(self.between_steps.get()), "negotiation_exchanges": self.get_negotiation_exchanges(),
         }
-        summary_fields = list(base) + list(self.last_run_stats)
+        summary_fields = list(base) + [k for k in self.last_run_stats if k not in base]
         summary_row = dict(base)
         summary_row.update(self.last_run_stats)
         self._csv_append("results_summary.csv", summary_fields, summary_row)
-        curve_fields = ["run_id", "algorithm", "map_name", "num_drones", "step",
-                "lidar_covered", "camera_covered", "total_reachable",
-                "lidar_coverage_pct", "camera_coverage_pct", "retaken_steps",
-                "sar_found", "cp_found"]
+        curve_fields = ["run_id", "algorithm", "map_name", "num_drones", "comm_mode", "comm_radius", "between_steps", "negotiation_exchanges",
+                        "step", "lidar_covered", "camera_covered", "total_reachable",
+                        "lidar_coverage_pct", "camera_coverage_pct", "retaken_steps",
+                        "sar_found", "cp_found"]
         for metric in self.current_run_metrics:
             row = {"run_id": run_id, "algorithm": self.algorithm_input.get(),
-                   "map_name": self.current_map_name, "num_drones": len(self.launch_positions)}
+                   "map_name": self.current_map_name, "num_drones": len(self.launch_positions),
+                   "comm_mode": comm_mode, "comm_radius": comm_radius,
+                   "between_steps": int(self.between_steps.get()), "negotiation_exchanges": self.get_negotiation_exchanges()}
             row.update(metric)
             self._csv_append("results_curves.csv", curve_fields, row)
         self.export_pgfplots([{"stats": self.last_run_stats,
@@ -761,82 +857,135 @@ class DroneVisualizer:
                                "heatmap": self.last_run_heatmap}], run_id)
 
     def export_pgfplots(self, records, timestamp):
-        if not records: return
-        if records:
-            data_dir = os.path.join(BASE_DIR, "pgfplots_data")
-            os.makedirs(data_dir, exist_ok=True)
-            clean = lambda value: "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(value))
-            prefix = f"{clean(self.current_map_name)}_{clean(self.algorithm_input.get())}_{clean(timestamp)}"
-            curve_path = os.path.join(data_dir, f"pgf_curves_{prefix}.dat")
-            max_step = max((metric.get("step", 0) for record in records for metric in record["metrics"]), default=0)
-            series = []
-            for record in records:
-                by_step = {metric["step"]: metric for metric in record["metrics"]}
-                last = {}
-                values = []
-                for step in range(1, max_step + 1):
-                    if step in by_step:
-                        last = by_step[step]
-                    if last:
-                        values.append((100.0 * last.get("lidar_covered", 0) / max(1, last.get("total_reachable", 1)),
-                                       100.0 * last.get("camera_covered", 0) / max(1, last.get("total_reachable", 1)),
-                                       last.get("retaken_steps", 0), last.get("sar_found", 0), last.get("cp_found", 0)))
-                series.append(values)
-            with open(curve_path, "w", encoding="utf-8") as output:
-                output.write("step lidar_pct_mean lidar_pct_std cam_pct_mean cam_pct_std retaken_mean retaken_std sar_mean cp_mean\n")
-                for index in range(max_step):
-                    row = [values[index] for values in series if index < len(values)]
-                    cols = list(zip(*row)) if row else [[] for _ in range(5)]
-                    means = [statistics.mean(col) if col else 0.0 for col in cols]
-                    stds = [statistics.stdev(col) if len(col) > 1 else 0.0 for col in cols[:3]]
-                    output.write(f"{index + 1} {means[0]:.4f} {stds[0]:.4f} {means[1]:.4f} {stds[1]:.4f} {means[2]:.4f} {stds[2]:.4f} {means[3]:.4f} {means[4]:.4f}\n")
+        if not records:
+            return
+        comm_mode, comm_radius = self.get_comm_settings()
+        data_dir = os.path.join(BASE_DIR, "pgfplots_data")
+        os.makedirs(data_dir, exist_ok=True)
+        clean = lambda value: "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(value))
+        comm_tag = f"comm_{clean(comm_mode)}" + (f"_r{clean(comm_radius)}" if comm_mode == "RADIUS" else "")
+        comm_tag += f"_step{int(self.between_steps.get())}_mcts{self.get_negotiation_exchanges()}"
+        prefix = f"{clean(self.current_map_name)}_{clean(self.algorithm_input.get())}_{comm_tag}_{clean(timestamp)}"
+        curve_path = os.path.join(data_dir, f"pgf_curves_{prefix}.dat")
+        max_step = max((metric.get("step", 0) for record in records for metric in record["metrics"]), default=0)
+        series = []
+        for record in records:
+            by_step = {metric["step"]: metric for metric in record["metrics"]}
+            last = {}
+            values = []
+            for step in range(1, max_step + 1):
+                if step in by_step:
+                    last = by_step[step]
+                if last:
+                    values.append((100.0 * last.get("lidar_covered", 0) / max(1, last.get("total_reachable", 1)),
+                                   100.0 * last.get("camera_covered", 0) / max(1, last.get("total_reachable", 1)),
+                                   last.get("retaken_steps", 0), last.get("sar_found", 0), last.get("cp_found", 0)))
+            series.append(values)
+        with open(curve_path, "w", encoding="utf-8") as output:
+            output.write(f"# comm_mode={comm_mode} comm_radius={comm_radius}\n")
+            output.write("step lidar_pct_mean lidar_pct_std cam_pct_mean cam_pct_std retaken_mean retaken_std sar_mean cp_mean\n")
+            for index in range(max_step):
+                row = [values[index] for values in series if index < len(values)]
+                cols = list(zip(*row)) if row else [[] for _ in range(5)]
+                means = [statistics.mean(col) if col else 0.0 for col in cols]
+                stds = [statistics.stdev(col) if len(col) > 1 else 0.0 for col in cols[:3]]
+                output.write(f"{index + 1} {means[0]:.4f} {stds[0]:.4f} {means[1]:.4f} {stds[1]:.4f} {means[2]:.4f} {stds[2]:.4f} {means[3]:.4f} {means[4]:.4f}\n")
 
-            heatmap_path = os.path.join(data_dir, f"pgf_heatmap_{prefix}.dat")
-            with open(heatmap_path, "w", encoding="utf-8") as output:
-                output.write("x y visits\n")
-                for y in range(self.height):
-                    for x in range(self.width):
-                        index = y * self.width + x
-                        if self.grid[y][x] in (1, 3):
-                            value = "nan"
-                        else:
-                            visits = [record["heatmap"][index] for record in records if len(record["heatmap"]) > index]
-                            value = f"{statistics.mean(visits):.4f}" if visits else "0.0000"
-                        output.write(f"{x} {y} {value}\n")
-                    output.write("\n")
+        heatmap_path = os.path.join(data_dir, f"pgf_heatmap_{prefix}.dat")
+        with open(heatmap_path, "w", encoding="utf-8") as output:
+            output.write(f"# comm_mode={comm_mode} comm_radius={comm_radius}\n")
+            output.write("x y visits\n")
+            for y in range(self.height):
+                for x in range(self.width):
+                    index = y * self.width + x
+                    if self.grid[y][x] in (1, 3):
+                        value = "nan"
+                    else:
+                        visits = [record["heatmap"][index] for record in records if len(record["heatmap"]) > index]
+                        value = f"{statistics.mean(visits):.4f}" if visits else "0.0000"
+                    output.write(f"{x} {y} {value}\n")
+                output.write("\n")
 
-            obstacle_path = os.path.join(data_dir, f"pgf_obstacles_{clean(self.current_map_name)}.dat")
-            with open(obstacle_path, "w", encoding="utf-8") as output:
-                output.write("x y\n")
-                for y in range(self.height):
-                    for x in range(self.width):
-                        if self.grid[y][x] in (1, 3): output.write(f"{x} {y}\n")
+        obstacle_path = os.path.join(data_dir, f"pgf_obstacles_{clean(self.current_map_name)}.dat")
+        with open(obstacle_path, "w", encoding="utf-8") as output:
+            output.write("x y\n")
+            for y in range(self.height):
+                for x in range(self.width):
+                    if self.grid[y][x] in (1, 3):
+                        output.write(f"{x} {y}\n")
 
-            tex_path = os.path.join(data_dir, f"pgf_plots_{prefix}.tex")
-            with open(tex_path, "w", encoding="utf-8") as output:
-                output.write("% Requires pgfplots and patterns\n% \\usepackage{pgfplots}\n% \\usetikzlibrary{patterns}\n")
-                output.write("\\begin{tikzpicture}\n\\begin{axis}[title={LIDAR vs. Camera Coverage},xlabel={Steps},ylabel={Coverage (\\%)},legend pos=south east]\n")
-                output.write(f"\\addplot table[x=step,y=lidar_pct_mean] {{{os.path.basename(curve_path)}}};\\addlegendentry{{LIDAR}}\n")
-                output.write(f"\\addplot table[x=step,y=cam_pct_mean] {{{os.path.basename(curve_path)}}};\\addlegendentry{{Camera}}\n\\end{{axis}}\\end{{tikzpicture}}\n\n")
-                output.write("\\begin{tikzpicture}\n\\begin{axis}[title={Cumulative Retaken Steps},xlabel={Steps},ylabel={Retaken steps}]\n")
-                output.write(f"\\addplot table[x=step,y=retaken_mean] {{{os.path.basename(curve_path)}}};\n\\end{{axis}}\\end{{tikzpicture}}\n\n")
-                output.write(f"\\begin{{tikzpicture}}\\begin{{axis}}[title={{2D Visit Heatmap}},y dir=reverse,axis equal image,colorbar,point meta min=0,point meta max=5,xmin=-0.5,xmax={self.width - 0.5},ymin=-0.5,ymax={self.height - 0.5},colormap={{whiteRed}}{{color=(white) color=(red!60!white) color=(red!85!black)}},unbounded coords=jump]\n")
-                output.write(f"\\addplot[matrix plot*,point meta=explicit,mesh/cols={self.width},mesh/rows={self.height}] table[x=x,y=y,meta=visits] {{{os.path.basename(heatmap_path)}}};\n")
-                for y in range(self.height):
-                    for x in range(self.width):
-                        if self.grid[y][x] in (1, 3):
-                            output.write(f"\\draw[pattern=north east lines,pattern color=black,draw=black,line width=0.2pt] (axis cs:{x - 0.5},{y - 0.5}) rectangle (axis cs:{x + 0.5},{y + 0.5});\n")
-                output.write("\\end{axis}\n\\end{tikzpicture}\n\n")
-                output.write(f"\\begin{{tikzpicture}}\\begin{{axis}}[title={{3D Visit Surface}},point meta min=0,point meta max=5,zmin=0,colorbar,colormap={{whiteRed}}{{color=(white) color=(red!60!white) color=(red!85!black)}},unbounded coords=jump]\n")
-                output.write(f"\\addplot3[surf,shader=interp] table[x=x,y=y,z=visits] {{{os.path.basename(heatmap_path)}}};\n\\end{{axis}}\\end{{tikzpicture}}\n")
+        tex_path = os.path.join(data_dir, f"pgf_plots_{prefix}.tex")
+        with open(tex_path, "w", encoding="utf-8") as output:
+            output.write(f"% comm_mode={comm_mode} comm_radius={comm_radius}\n")
+            output.write("% Requires pgfplots and patterns\n% \\usepackage{pgfplots}\n% \\usetikzlibrary{patterns}\n")
+            output.write("\\begin{tikzpicture}\n\\begin{axis}[title={LIDAR vs. Camera Coverage},xlabel={Steps},ylabel={Coverage (\\%)},legend pos=south east]\n")
+            output.write(f"\\addplot table[x=step,y=lidar_pct_mean] {{{os.path.basename(curve_path)}}};\\addlegendentry{{LIDAR}}\n")
+            output.write(f"\\addplot table[x=step,y=cam_pct_mean] {{{os.path.basename(curve_path)}}};\\addlegendentry{{Camera}}\n\\end{{axis}}\\end{{tikzpicture}}\n\n")
+            output.write("\\begin{tikzpicture}\n\\begin{axis}[title={Cumulative Retaken Steps},xlabel={Steps},ylabel={Retaken steps}]\n")
+            output.write(f"\\addplot table[x=step,y=retaken_mean] {{{os.path.basename(curve_path)}}};\n\\end{{axis}}\\end{{tikzpicture}}\n\n")
+            output.write(f"\\begin{{tikzpicture}}\\begin{{axis}}[title={{2D Visit Heatmap}},y dir=reverse,axis equal image,colorbar,point meta min=0,point meta max=5,xmin=-0.5,xmax={self.width - 0.5},ymin=-0.5,ymax={self.height - 0.5},colormap={{whiteRed}}{{color=(white) color=(red!60!white) color=(red!85!black)}},unbounded coords=jump]\n")
+            output.write(f"\\addplot[matrix plot*,point meta=explicit,mesh/cols={self.width},mesh/rows={self.height}] table[x=x,y=y,meta=visits] {{{os.path.basename(heatmap_path)}}};\n")
+            for y in range(self.height):
+                for x in range(self.width):
+                    if self.grid[y][x] in (1, 3):
+                        output.write(f"\\draw[pattern=north east lines,pattern color=black,draw=black,line width=0.2pt] (axis cs:{x - 0.5},{y - 0.5}) rectangle (axis cs:{x + 0.5},{y + 0.5});\n")
+            output.write("\\end{axis}\n\\end{tikzpicture}\n\n")
+            output.write(f"\\begin{{tikzpicture}}\\begin{{axis}}[title={{3D Visit Surface}},point meta min=0,point meta max=5,zmin=0,colorbar,colormap={{whiteRed}}{{color=(white) color=(red!60!white) color=(red!85!black)}},unbounded coords=jump]\n")
+            output.write(f"\\addplot3[surf,shader=interp] table[x=x,y=y,z=visits] {{{os.path.basename(heatmap_path)}}};\n\\end{{axis}}\\end{{tikzpicture}}\n")
 
     def _build_stdin(self):
         flags = (int(self.sar_enabled.get()), int(self.sar_rtl.get()), int(self.cp_enabled.get()),
                  int(self.cp_coords.get()), int(self.cp_rtl.get()))
-        text = f"{self.width} {self.height} {len(self.launch_positions)} {self.fov_slider.get()} {self.camera_fov_slider.get()} {' '.join(map(str, flags))}\n"
+        comm_mode, comm_radius = self.get_comm_settings()
+        text = (f"{self.width} {self.height} {len(self.launch_positions)} "
+                f"{self.fov_slider.get()} {self.camera_fov_slider.get()} "
+                f"{' '.join(map(str, flags))} {comm_mode} {comm_radius} "
+                f"{int(self.between_steps.get())} {self.get_negotiation_exchanges()}\n")
         text += "".join(f"{x} {y}\n" for x, y in self.launch_positions)
         text += "".join(" ".join(map(str, row)) + "\n" for row in self.grid)
         return text
+
+    def run_watchman(self):
+        if self.running or self.watchman_busy:
+            return
+        snapshot = dict(name=self.current_map_name, width=self.width, height=self.height,
+                        grid=[row[:] for row in self.grid], launch_positions=list(self.launch_positions),
+                        fov=self.fov_slider.get(), camera_fov=self.camera_fov_slider.get(),
+                        sar_enabled=self.sar_enabled.get(), cp_enabled=self.cp_enabled.get())
+        folder = Path(BASE_DIR) / "watchman_runs" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        replies = queue.Queue()
+        self.watchman_busy = True
+        self.watchman_btn.config(state=tk.DISABLED)
+        self.benchmark_status.config(text="Planning full-map camera coverage…")
+
+        def worker():
+            try:
+                result = watchman.solve(snapshot)
+                watchman.write_result(result, folder)
+                replies.put((result[0], None))
+            except Exception as error:
+                replies.put((None, str(error)))
+
+        def finish():
+            try:
+                report, error = replies.get_nowait()
+            except queue.Empty:
+                self.root.after(80, finish)
+                return
+            self.watchman_busy = False
+            if not self.running and str(self.batch_btn["state"]) != tk.DISABLED:
+                self.watchman_btn.config(state=tk.NORMAL)
+            if error:
+                self.benchmark_status.config(text="Watchman benchmark failed")
+                messagebox.showerror("Watchman", error)
+                return
+            self.benchmark_status.config(text=f"Watchman: {report['status']}")
+            messagebox.showinfo("Watchman benchmark",
+                f"Status: {report['status']}\nFirst full camera coverage: {report['full_camera_step']} ticks\n"
+                f"Makespan lower bound: {report['makespan_lower_bound']} ticks\nResults: {folder}")
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(80, finish)
 
     def run_batch(self):
         if self.running:
@@ -846,12 +995,12 @@ class DroneVisualizer:
         except ValueError:
             trials = 1
         self.set_benchmark_controls(tk.DISABLED)
-        threading.Thread(target=self._run_batch_worker, args=(trials,), daemon=True).start()
+        threading.Thread(target=self._run_batch_worker, args=(trials, self._build_stdin()), daemon=True).start()
 
-    def _run_batch_worker(self, trials):
+    def _run_batch_worker(self, trials, setup_data):
         results = []
         for trial in range(trials):
-            process = subprocess.run([os.path.join(BASE_DIR, "drone")], input=self._build_stdin(), text=True,
+            process = subprocess.run([os.path.join(BASE_DIR, "drone")], input=setup_data, text=True,
                                      capture_output=True, check=False)
             metrics = []
             stats = None
@@ -887,20 +1036,26 @@ class DroneVisualizer:
     def _log_batch_result(self, run_id, stats, metrics):
         if not self.save_csv.get():
             return
+        comm_mode, comm_radius = self.get_comm_settings()
         base = {"timestamp": datetime.now().isoformat(timespec="seconds"), "run_id": run_id,
                 "algorithm": self.algorithm_input.get(), "map_name": self.current_map_name,
                 "width": self.width, "height": self.height, "num_drones": len(self.launch_positions),
                 "fov": self.fov_slider.get(), "camera_fov": self.camera_fov_slider.get(),
                 "sar_enabled": int(self.sar_enabled.get()), "cp_enabled": int(self.cp_enabled.get()),
-                "cp_coords": int(self.cp_coords.get())}
-        self._csv_append("results_summary.csv", list(base) + list(stats), {**base, **stats})
-        fields = ["run_id", "algorithm", "map_name", "num_drones", "step", "lidar_covered",
-              "camera_covered", "total_reachable", "lidar_coverage_pct",
-              "camera_coverage_pct", "retaken_steps", "sar_found", "cp_found"]
+                "cp_coords": int(self.cp_coords.get()),
+                "comm_mode": comm_mode, "comm_radius": comm_radius,
+                "between_steps": int(self.between_steps.get()), "negotiation_exchanges": self.get_negotiation_exchanges()}
+        summary_fields = list(base) + [k for k in stats if k not in base]
+        self._csv_append("results_summary.csv", summary_fields, {**base, **stats})
+        fields = ["run_id", "algorithm", "map_name", "num_drones", "comm_mode", "comm_radius", "between_steps", "negotiation_exchanges",
+                  "step", "lidar_covered", "camera_covered", "total_reachable",
+                  "lidar_coverage_pct", "camera_coverage_pct", "retaken_steps", "sar_found", "cp_found"]
         for metric in metrics:
             self._csv_append("results_curves.csv", fields,
                              {"run_id": run_id, "algorithm": self.algorithm_input.get(),
-                              "map_name": self.current_map_name, "num_drones": len(self.launch_positions), **metric})
+                              "map_name": self.current_map_name, "num_drones": len(self.launch_positions),
+                              "comm_mode": comm_mode, "comm_radius": comm_radius,
+                              "between_steps": int(self.between_steps.get()), "negotiation_exchanges": self.get_negotiation_exchanges(), **metric})
 
     def _finish_batch(self, results):
         self.set_benchmark_controls(tk.NORMAL)
@@ -909,6 +1064,7 @@ class DroneVisualizer:
             return
         stats_records = [record["stats"] for record in results]
         batch_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        comm_mode, comm_radius = self.get_comm_settings()
         average = {}
         for key in stats_records[0]:
             values = [float(item[key]) for item in stats_records if isinstance(item.get(key), (int, float))]
@@ -921,6 +1077,8 @@ class DroneVisualizer:
                 "num_drones": len(self.launch_positions), "fov": self.fov_slider.get(),
                 "camera_fov": self.camera_fov_slider.get(), "sar_enabled": int(self.sar_enabled.get()),
                 "cp_enabled": int(self.cp_enabled.get()), "cp_coords": int(self.cp_coords.get()),
+                "comm_mode": comm_mode, "comm_radius": comm_radius,
+                "between_steps": int(self.between_steps.get()), "negotiation_exchanges": self.get_negotiation_exchanges(),
                 "status": "AVERAGE", **average}
         if self.save_csv.get():
             self._csv_append("results_summary.csv", list(base) + [key for key in stats_records[0] if key not in base], base)
@@ -928,12 +1086,12 @@ class DroneVisualizer:
 
         keys = ["exploration_steps", "total_steps", "coverage_pct", "camera_overlap_ratio",
                 "revisited_steps", "inter_drone_overlap_tiles", "total_swarm_distance",
-                "total_hovers", "tsdf_exposure_pct", "avg_planning_ms"]
+                "total_hovers", "tsdf_exposure_pct", "avg_planning_ms", "comm_delivery_ratio"]
         lines = []
         for key in keys:
-            values = [float(item["stats"][key]) for item in results if key in item["stats"]]
+            values = [float(item["stats"][key]) for item in results if isinstance(item["stats"].get(key), (int, float))]
             if values:
-                lines.append(f"{key}: {statistics.mean(values):.2f} +/- {statistics.stdev(values) if len(values) > 1 else 0.0:.2f}")
+                lines.append(f"{key}: {statistics.mean(values):.4f} +/- {statistics.stdev(values) if len(values) > 1 else 0.0:.4f}")
         success = 100.0 * sum(item["stats"].get("status") == "DONE" for item in results) / len(results)
         lines.append(f"success_rate: {success:.2f}%")
         summary = "\n".join(lines)
@@ -964,6 +1122,9 @@ class DroneVisualizer:
                     drone_id, coords = data
                     self.mcts_plans[drone_id] = coords
                     self.astar_plans[drone_id] = []
+                elif msg_type == "PLAN_ORIGIN":
+                    drone_id, x, y = data
+                    self.plan_origins[drone_id] = (x, y)
                 elif msg_type == "BEST_PATH":
                     drone_id, coords = data
                     self.best_full_plans[drone_id] = coords
@@ -984,8 +1145,7 @@ class DroneVisualizer:
                     self.visit_counts[new_y][new_x] += 1
                     self.observe_from_position(new_x, new_y)
 
-                    # Trim the first step from best_full_plans if it matches the step just taken
-                    if drone_id in self.best_full_plans and len(self.best_full_plans[drone_id]) >= 2:
+                    if drone_id not in self.plan_origins and drone_id in self.best_full_plans and len(self.best_full_plans[drone_id]) >= 2:
                         if self.best_full_plans[drone_id][0] == new_x and self.best_full_plans[drone_id][1] == new_y:
                             self.best_full_plans[drone_id] = self.best_full_plans[drone_id][2:]
 
@@ -1017,28 +1177,11 @@ class DroneVisualizer:
         if self.running:
             self.root.after(10, self.process_queue)
 
-    def run_cpp_brain(self):
-        process = subprocess.Popen(['./drone'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-
-        sar_en = 1 if self.sar_enabled.get() else 0
-        sar_rtl_flag = 1 if self.sar_rtl.get() else 0
-        cp_en = 1 if self.cp_enabled.get() else 0
-        cp_coords_flag = 1 if self.cp_coords.get() else 0
-        cp_rtl_flag = 1 if self.cp_rtl.get() else 0
-
-        num_drones = len(self.drone_positions)
-        setup_data = (
-            f"{self.width} {self.height} {num_drones} "
-            f"{self.fov_slider.get()} {self.camera_fov_slider.get()} "
-            f"{sar_en} {sar_rtl_flag} {cp_en} {cp_coords_flag} {cp_rtl_flag}\n"
-        )
-        for dx, dy in self.drone_positions:
-            setup_data += f"{dx} {dy}\n"
-        for row in self.grid:
-            setup_data += " ".join(map(str, row)) + "\n"
-
+    def run_cpp_brain(self, setup_data):
+        process = subprocess.Popen([os.path.join(BASE_DIR, "drone")], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, text=True)
         process.stdin.write(setup_data)
-        process.stdin.flush()
+        process.stdin.close()
 
         for line in process.stdout:
             line = line.strip()
@@ -1066,6 +1209,9 @@ class DroneVisualizer:
                 parts = list(map(int, line.split()[1:]))
                 if len(parts) >= 1:
                     self.ui_queue.put(("ASTAR", (parts[0], parts[1:])))
+                continue
+            if line.startswith("PLAN_ORIGIN "):
+                self.ui_queue.put(("PLAN_ORIGIN", tuple(map(int, line.split()[1:]))))
                 continue
             if line.startswith("BEST_PATH"):
                 parts = list(map(int, line.split()[1:]))
@@ -1132,4 +1278,3 @@ if __name__ == "__main__":
     root = tk.Tk()
     app = DroneVisualizer(root)
     root.mainloop()
-    

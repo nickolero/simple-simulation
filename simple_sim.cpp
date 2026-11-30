@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <sstream>
+#include <functional>
+#include <cstdlib>
 
 // A simple 2D position struct
 struct Position {
@@ -31,6 +33,16 @@ struct Position {
         return !(*this == other);
     }
 };
+
+constexpr int MCTS_OUTER_ITERATIONS = 10;
+struct CommConfig {
+    std::string mode = "100"; // "100", "75", "50", "25", "0", "RADIUS"
+    double radius = 6.0;
+    unsigned int seed = 0;
+    bool between_steps = true;
+    int negotiation_exchanges = 0;
+};
+
 
 struct AStarNode {
     Position pos;
@@ -611,7 +623,7 @@ public:
         return obs;
     }
 
-    void observePhysicalCameraFOV(int drone_x, int drone_y, const std::vector<std::vector<int>>& true_map) {
+    void observePhysicalCameraFOV(int drone_x, int drone_y, const std::vector<std::vector<int>>& true_map, bool report = true) {
         int radius = camera_fov_radius;
         int radius_squared = radius * radius;
 
@@ -627,17 +639,17 @@ public:
                         int true_tile = true_map[view_y][view_x];
                         if (true_tile == 3 && sar_enabled) {
                             if (discovered_sar.insert({view_x, view_y}).second) {
-                                std::cout << "FOUND_SAR " << view_x << " " << view_y << "\n" << std::flush;
+                                if (report) std::cout << "FOUND_SAR " << view_x << " " << view_y << "\n" << std::flush;
                             }
                         } else if (true_tile == 4 && cp_enabled) {
                             if (discovered_cp.insert({view_x, view_y}).second) {
                                 known_uncollected_cp.erase({view_x, view_y});
-                                std::cout << "FOUND_CP " << view_x << " " << view_y << "\n" << std::flush;
+                                if (report) std::cout << "FOUND_CP " << view_x << " " << view_y << "\n" << std::flush;
                             }
                         }
 
+                        ++camera_observations[view_y][view_x];
                         if (!isOpaqueTile(grid[view_y][view_x])) {
-                            camera_observations[view_y][view_x]++;
                             if (grid[view_y][view_x] == 0) {
                                 grid[view_y][view_x] = 2;
                             }
@@ -665,7 +677,7 @@ public:
         }
     }
 
-    void rebuildFrontiers(const TSDFMap& tsdf, const std::vector<std::vector<int>>* true_map_ptr = nullptr) {
+    void rebuildFrontiers(const TSDFMap& tsdf) {
         lidar_frontiers.clear();
         camera_frontiers.clear();
 
@@ -698,10 +710,8 @@ public:
                         int ny = y + dy[direction * 2];
                         if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
                         bool unseen_neighbor = (grid[ny][nx] == -1);
-                        bool uninspected_sar_neighbor = (sar_enabled && true_map_ptr != nullptr &&
-                                                         (*true_map_ptr)[ny][nx] == 3 &&
-                                                         grid[ny][nx] == 1 &&
-                                                         discovered_sar.count({nx, ny}) == 0);
+                        bool uninspected_sar_neighbor = sar_enabled && grid[ny][nx] == 1 &&
+                                                        camera_observations[ny][nx] == 0;
                         if (unseen_neighbor || uninspected_sar_neighbor) {
                             lidar_frontiers.insert({x, y});
                             frontier_dist_flat[idx] = 0.0;
@@ -1166,32 +1176,122 @@ struct CandidateSequence {
     }
 };
 
-struct DroneAgent {
-        int id;
-        Position home_pos;
-        Position drone_pos;
-        Position prev_pos = {-1, -1};
-        Position prev2_pos = {-1, -1};
-
-        std::vector<int> flat_own_visits;
-        std::unique_ptr<MCTSNode> mcts_root = nullptr;
-        std::deque<Position> current_plan;
-        std::vector<Position> best_full_plan;
-        std::vector<Position> rtl_path;
-        bool rtl_active = false;
-        bool pending_hover_at_path_end = false;
-
-        std::vector<CandidateSequence> sparse_domain;
-        CandidateSequence committed_sequence;
-        double beta = 400.0;
-        double winning_expected_utility = 0.0;
-
-        DroneAgent(int drone_id, Position start, int w, int h)
-                : id(drone_id), home_pos(start), drone_pos(start),
-                    flat_own_visits(w * h, 0) {
-                flat_own_visits[start.y * w + start.x] = 1;
-        }
+struct TeammateBelief {
+    Position pos{-1, -1};
+    std::deque<Position> current_plan;
+    CandidateSequence committed_sequence;
+    std::vector<CandidateSequence> sparse_domain;
+    double winning_expected_utility = 0.0;
+    bool has_received = false;
+    std::vector<int> own_visits;
 };
+
+struct DroneAgent {
+    int id;
+    std::mt19937 planner_rng;
+    Position home_pos;
+    Position drone_pos;
+    Position prev_pos = {-1, -1};
+    Position prev2_pos = {-1, -1};
+
+    Environment local_map;
+    TSDFMap local_tsdf;
+
+    std::vector<int> flat_own_visits;
+    std::unique_ptr<MCTSNode> mcts_root = nullptr;
+    std::deque<Position> current_plan;
+    std::vector<Position> best_full_plan;
+    Position display_origin;
+    std::vector<Position> display_best;
+    std::vector<std::vector<Position>> display_candidates;
+    std::vector<Position> rtl_path;
+    bool rtl_active = false;
+    bool pending_hover_at_path_end = false;
+
+    std::vector<CandidateSequence> sparse_domain;
+    CandidateSequence committed_sequence;
+    double beta = 400.0;
+    double winning_expected_utility = 0.0;
+
+    std::vector<TeammateBelief> teammate_beliefs;
+
+    DroneAgent(int drone_id, Position start, int w, int h, int num_drones,
+               int fov, int cam_fov, bool sar_en, bool sar_rtl_f,
+               bool cp_en, bool cp_coords_f, bool cp_rtl_f)
+        : id(drone_id), home_pos(start), drone_pos(start),
+          local_map(w, h, -1, fov, cam_fov),
+          local_tsdf(w, h, 5.0),
+          flat_own_visits(w * h, 0),
+          teammate_beliefs(num_drones) {
+        local_map.sar_enabled = sar_en;
+        local_map.sar_rtl = sar_rtl_f;
+        local_map.cp_enabled = cp_en;
+        local_map.cp_coords_known = cp_coords_f;
+        local_map.cp_rtl = cp_rtl_f;
+        flat_own_visits[start.y * w + start.x] = 1;
+    }
+};
+
+struct CommPackage {
+    int sender_id = -1;
+    Position pos{-1, -1};
+    std::vector<Position> current_plan;
+    CandidateSequence committed_sequence;
+    std::vector<CandidateSequence> sparse_domain;
+    double winning_expected_utility = 0.0;
+
+    std::vector<int> own_visits;
+
+    // Map & mission knowledge sync (only merged when message arrives)
+    std::vector<std::vector<int>> grid;
+    std::vector<std::vector<int>> camera_observations;
+    std::set<Position> discovered_sar;
+    std::set<Position> discovered_cp;
+    std::set<Position> known_uncollected_cp;
+};
+
+// Sample one undirected direct link per pair for this exchange.
+std::vector<std::vector<bool>> sampleDirectLinks(
+    const std::vector<DroneAgent>& agents,
+    const CommConfig& comm,
+    std::mt19937& gen) {
+
+    int n = static_cast<int>(agents.size());
+    std::vector<std::vector<bool>> adj(n, std::vector<bool>(n, false));
+    std::uniform_real_distribution<double> dist(0.0, 100.0);
+
+    double prob_threshold = 100.0;
+    bool use_radius = (comm.mode == "RADIUS");
+    if (!use_radius) {
+        if (comm.mode == "100") prob_threshold = 100.0;
+        else if (comm.mode == "75") prob_threshold = 75.0;
+        else if (comm.mode == "50") prob_threshold = 50.0;
+        else if (comm.mode == "25") prob_threshold = 25.0;
+        else if (comm.mode == "0") prob_threshold = 0.0;
+    }
+
+    for (int a = 0; a < n; ++a) {
+        adj[a][a] = true;
+        for (int b = a + 1; b < n; ++b) {
+            bool link_up = false;
+            if (use_radius) {
+                double d = std::hypot(
+                    static_cast<double>(agents[a].drone_pos.x - agents[b].drone_pos.x),
+                    static_cast<double>(agents[a].drone_pos.y - agents[b].drone_pos.y)
+                );
+                link_up = (d < comm.radius);
+            } else {
+                if (prob_threshold >= 100.0) link_up = true;
+                else if (prob_threshold <= 0.0) link_up = false;
+                else link_up = (dist(gen) < prob_threshold);
+            }
+            adj[a][b] = link_up;
+            adj[b][a] = link_up;
+        }
+    }
+
+    return adj;
+}
 
 struct TeammateMask {
     std::vector<int8_t> masked_grid;
@@ -1245,6 +1345,72 @@ TeammateMask buildTeammateMaskFast(
         }
     }
     return mask;
+}
+
+void applyCommPackage(DroneAgent& receiver, const CommPackage& pkg) {
+    if (pkg.sender_id == receiver.id) return;
+
+    TeammateBelief& belief = receiver.teammate_beliefs[pkg.sender_id];
+    belief.pos = pkg.pos;
+    belief.current_plan.assign(pkg.current_plan.begin(), pkg.current_plan.end());
+    belief.committed_sequence = pkg.committed_sequence;
+    belief.sparse_domain = pkg.sparse_domain;
+    belief.winning_expected_utility = pkg.winning_expected_utility;
+    belief.has_received = true;
+    auto& map = receiver.local_map;
+    for (size_t i = 0; i < pkg.own_visits.size(); ++i) {
+        int previous = belief.own_visits.empty() ? 0 : belief.own_visits[i];
+        int delta = pkg.own_visits[i] - previous;
+        map.visits[i / map.getWidth()][i % map.getWidth()] += delta;
+        map.flat_visits[i] += delta;
+    }
+    belief.own_visits = pkg.own_visits;
+
+    int H = receiver.local_map.getHeight();
+    int W = receiver.local_map.getWidth();
+    std::vector<Position> newly_known_walls;
+    bool any_map_change = false;
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            int remote_v = pkg.grid[y][x];
+            int& local_v = receiver.local_map.grid[y][x];
+            if (remote_v != -1 && (local_v == -1 || (local_v == 0 && remote_v == 2))) {
+                if (local_v == -1 && Environment::isOpaqueTile(remote_v)) {
+                    newly_known_walls.push_back({x, y});
+                }
+                local_v = remote_v;
+                any_map_change = true;
+            }
+            if (pkg.camera_observations[y][x] > receiver.local_map.camera_observations[y][x]) {
+                receiver.local_map.camera_observations[y][x] = pkg.camera_observations[y][x];
+                any_map_change = true;
+            }
+        }
+    }
+
+    for (const auto& s : pkg.discovered_sar) {
+        if (receiver.local_map.discovered_sar.insert(s).second) any_map_change = true;
+    }
+    for (const auto& c : pkg.discovered_cp) {
+        if (receiver.local_map.discovered_cp.insert(c).second) {
+            receiver.local_map.known_uncollected_cp.erase(c);
+            any_map_change = true;
+        }
+    }
+    for (const auto& kc : pkg.known_uncollected_cp) {
+        if (receiver.local_map.discovered_cp.count(kc) == 0) {
+            if (receiver.local_map.known_uncollected_cp.insert(kc).second) any_map_change = true;
+        }
+    }
+
+    if (!newly_known_walls.empty()) {
+        receiver.local_tsdf.updateTSDF(newly_known_walls);
+    }
+    if (any_map_change) {
+        receiver.local_map.invalidateAllCellCaches();
+        receiver.local_map.rebuildFrontiers(receiver.local_tsdf);
+    }
 }
 
 double evaluateLocalMarginalUtilityFast(
@@ -1763,23 +1929,31 @@ void sampleTeammateSequencesFast(
 
     out_other_seqs.clear();
     out_other_roots.clear();
+    const DroneAgent& self = agents[self_idx];
 
     for (size_t r = 0; r < agents.size(); ++r) {
         if (static_cast<int>(r) == self_idx) continue;
 
-        out_other_roots.push_back(agents[r].drone_pos);
+        const TeammateBelief& b = self.teammate_beliefs[r];
+        if (!b.has_received){
+            out_other_roots.push_back(Position{-1, -1});
+            out_other_seqs.push_back(nullptr);
+            continue;
+        }
 
-        if (!agents[r].current_plan.empty()) {
-            out_other_seqs.push_back(&agents[r].committed_sequence);
-        } else if (!agents[r].sparse_domain.empty()) {
+        out_other_roots.push_back(b.pos);
+
+        if (!b.current_plan.empty()) {
+            out_other_seqs.push_back(&b.committed_sequence);
+        } else if (!b.sparse_domain.empty()) {
             std::vector<double> probs;
-            probs.reserve(agents[r].sparse_domain.size());
-            for (const auto& cand : agents[r].sparse_domain) {
+            probs.reserve(b.sparse_domain.size());
+            for (const auto& cand : b.sparse_domain) {
                 probs.push_back(std::max(1e-6, cand.prob));
             }
             std::discrete_distribution<> dist(probs.begin(), probs.end());
             int pick = dist(gen);
-            out_other_seqs.push_back(&agents[r].sparse_domain[pick]);
+            out_other_seqs.push_back(&b.sparse_domain[pick]);
         } else {
             out_other_seqs.push_back(nullptr);
         }
@@ -1907,37 +2081,13 @@ void updateDistributionPC(
     size_t K = self.sparse_domain.size();
     if (K == 0) return;
 
-    std::vector<int> peer_indices;
-    for (size_t r = 0; r < agents.size(); ++r) {
-        if (static_cast<int>(r) != self_idx) {
-            peer_indices.push_back(static_cast<int>(r));
-        }
-    }
-
-    if (peer_indices.empty()) {
+    bool have_peer_plan = std::any_of(self.teammate_beliefs.begin(), self.teammate_beliefs.end(),
+        [](const TeammateBelief& b) { return b.has_received; });
+    if (!have_peer_plan) {
         TeammateMask empty_mask(known_map, max_steps);
         for (size_t k = 0; k < K; ++k) {
             self.sparse_domain[k].cond_utility = evaluateLocalMarginalUtilityFast(
                 self, self.sparse_domain[k].path, known_map, empty_mask, tsdf);
-        }
-    } else if (peer_indices.size() == 1 && agents[peer_indices[0]].current_plan.empty() &&
-               !agents[peer_indices[0]].sparse_domain.empty()) {
-        const DroneAgent& peer = agents[peer_indices[0]];
-        std::vector<double> cond_u(K, 0.0);
-
-        for (const auto& peer_cand : peer.sparse_domain) {
-            if (peer_cand.prob <= 1e-6) continue;
-            std::vector<const CandidateSequence*> other_seqs = {&peer_cand};
-            std::vector<Position> other_roots = {peer.drone_pos};
-            TeammateMask mask = buildTeammateMaskFast(known_map, other_seqs, other_roots, max_steps);
-
-            for (size_t k = 0; k < K; ++k) {
-                double f_val = evaluateLocalMarginalUtilityFast(self, self.sparse_domain[k].path, known_map, mask, tsdf);
-                cond_u[k] += peer_cand.prob * f_val;
-            }
-        }
-        for (size_t k = 0; k < K; ++k) {
-            self.sparse_domain[k].cond_utility = cond_u[k];
         }
     } else {
         std::vector<double> cond_u(K, 0.0);
@@ -1989,10 +2139,9 @@ void updateDistributionPC(
 void runDecMCTSForSwarm(
     const std::vector<int>& planning_drones,
     std::vector<DroneAgent>& agents,
-    const Environment& known_map,
-    const TSDFMap& tsdf,
-    std::mt19937& gen,
-    int N_outer = 10,
+    const std::function<void()>& exchange,
+    int exchange_count,
+    int N_outer = MCTS_OUTER_ITERATIONS, // default 10
     int tau_n = 60,
     size_t K_s = 8,
     int rollout_horizon = 10,
@@ -2000,15 +2149,10 @@ void runDecMCTSForSwarm(
 
     if (planning_drones.empty()) return;
 
-    for (auto& ag : agents) {
-        if (!ag.current_plan.empty()) {
-            ag.committed_sequence.path.assign(ag.current_plan.begin(), ag.current_plan.end());
-            ag.committed_sequence.precomputeFootprints(known_map, tsdf);
-        }
-    }
-
     for (int id : planning_drones) {
         DroneAgent& ag = agents[id];
+        const auto& known_map = ag.local_map;
+        const auto& tsdf = ag.local_tsdf;
         if (!ag.mcts_root || ag.mcts_root->state != ag.drone_pos) {
             ag.mcts_root = std::make_unique<MCTSNode>(ag.drone_pos);
         }
@@ -2023,7 +2167,10 @@ void runDecMCTSForSwarm(
     for (int n = 0; n < N_outer; ++n) {
         for (int id : planning_drones) {
             DroneAgent& ag = agents[id];
+            const auto& known_map = ag.local_map;
+            const auto& tsdf = ag.local_tsdf;
 
+            auto& gen = ag.planner_rng;
             for (int sample = 0; sample < tau_n; ++sample) {
                 MCTSNode* leaf = ag.mcts_root.get();
                 std::vector<MCTSNode*> tree_path;
@@ -2040,7 +2187,7 @@ void runDecMCTSForSwarm(
                 }
 
                 MCTSNode* simulation_node = leaf;
-                if (!leaf->children.empty()) {
+                if (!leaf->children.empty() && static_cast<int>(tree_path.size()) < rollout_horizon) {
                     MCTSNode* child = leaf->getBestChildDUCT(known_map, tsdf);
                     if (child != nullptr) {
                         simulation_node = child;
@@ -2066,8 +2213,18 @@ void runDecMCTSForSwarm(
         }
 
         for (int id : planning_drones) {
-            updateDistributionPC(id, agents, known_map, tsdf, gen, rollout_horizon, 25);
+            updateDistributionPC(id, agents, agents[id].local_map, agents[id].local_tsdf, agents[id].planner_rng, rollout_horizon, 25);
             agents[id].beta *= 0.88;
+        }
+        // Round boundaries to the nearest completed outer iteration.
+        for (int k = 1; k <= exchange_count; ++k) {
+            if (n + 1 == std::lround(double(k * N_outer) / (exchange_count + 1))) {
+                exchange();
+                for (int id : planning_drones) {
+                    auto& ag = agents[id];
+                    ag.mcts_root->pruneInvalidNodes(ag.local_map, ag.local_tsdf);
+                }
+            }
         }
     }
 
@@ -2146,7 +2303,7 @@ std::vector<Position> calculateAStar(
 
         std::vector<Position> neighbors = map.getLegalMoves(current_x, current_y, true, tsdf);
         for (const auto& neighbor : neighbors) {
-            if (current_x == start.x && current_y == start.y && dynamic_obstacles.count(neighbor)) {
+            if (dynamic_obstacles.count(neighbor)) {
                 continue;
             }
             int neighbor_x = neighbor.x;
@@ -2159,9 +2316,6 @@ std::vector<Position> calculateAStar(
             if (tsdf_value < safe_clearance) {
                 double deficit = safe_clearance - tsdf_value;
                 proximity_penalty = static_cast<int>(std::round(deficit * deficit * 60.0));
-            }
-            if (dynamic_obstacles.count(neighbor)) {
-                proximity_penalty += 150;
             }
 
             int move_cost = (neighbor_x != current_x && neighbor_y != current_y) ? 14 : 10;
@@ -2183,6 +2337,10 @@ struct RunStats {
     int total_reachable_free_tiles = 0;
     int total_moves = 0;
     int total_hovers = 0;
+    std::uint64_t same_tile_collisions = 0;
+    std::uint64_t edge_swaps = 0;
+    std::uint64_t diagonal_crossings = 0;
+    std::uint64_t tile_handoffs = 0;
     int turns_0_deg = 0;
     int turns_45_deg = 0;
     int turns_90_deg = 0;
@@ -2208,7 +2366,28 @@ struct RunStats {
     int real_camera_overlap = 0;
     std::vector<int> sar_discovery_steps;
     std::vector<int> cp_discovery_steps;
+    int comm_cycles = 0;
+    int negotiation_cycles = 0;
+    double between_step_ms = 0.0;
+    int comm_messages_attempted = 0;
+    int comm_messages_delivered = 0;
 };
+
+// Count one observation per unordered pair per tick. All coordinates are tile centres.
+void recordMovePair(Position a0, Position a1, Position b0, Position b1, RunStats& stats) {
+    if (a1 == b1) {
+        ++stats.same_tile_collisions;
+    } else if (a0 == b1 && b0 == a1) {
+        ++stats.edge_swaps;
+    } else if (a0.x != a1.x && a0.y != a1.y &&
+               b0.x != b1.x && b0.y != b1.y &&
+               a0.x + a1.x == b0.x + b1.x && a0.y + a1.y == b0.y + b1.y) {
+        // Two different unit diagonals share their midpoint halfway through the tick.
+        ++stats.diagonal_crossings;
+    } else if (a0 == b1 || b0 == a1) {
+        ++stats.tile_handoffs;
+    }
+}
 
 void recordRealOverlapForDrone(int drone_id, Position pos, const Environment& known_map,
                                const std::vector<std::vector<int>>& true_map, RunStats& stats) {
@@ -2320,7 +2499,7 @@ int countLidarCoveredTiles(const Environment& map) {
 }
 
 void emitStats(const std::string& status, int total_steps, const Environment& known_map,
-               const std::vector<DroneAgent>& agents, const TSDFMap&, const RunStats& stats) {
+               const CommConfig& comm_cfg, const std::vector<DroneAgent>& agents, const TSDFMap&, const RunStats& stats) {
     int camera_covered_tiles = countCameraCoveredTiles(known_map);
     int lidar_covered_tiles = countLidarCoveredTiles(known_map);
     const auto& visit_grid = stats.exploration_snapshot_taken ? stats.exploration_visits : known_map.visits;
@@ -2388,6 +2567,10 @@ void emitStats(const std::string& status, int total_steps, const Environment& kn
               << ",\"inter_drone_overlap_tiles\":" << inter_drone_overlap_tiles
               << ",\"total_swarm_distance\":" << stats.total_swarm_distance
               << ",\"total_hovers\":" << stats.total_hovers
+              << ",\"same_tile_collisions\":" << stats.same_tile_collisions
+              << ",\"edge_swaps\":" << stats.edge_swaps
+              << ",\"diagonal_crossings\":" << stats.diagonal_crossings
+              << ",\"tile_handoffs\":" << stats.tile_handoffs
               << ",\"turns_0_deg\":" << stats.turns_0_deg
               << ",\"turns_45_deg\":" << stats.turns_45_deg
               << ",\"turns_90_deg\":" << stats.turns_90_deg
@@ -2406,23 +2589,56 @@ void emitStats(const std::string& status, int total_steps, const Environment& kn
               << ",\"cp_found\":" << known_map.discovered_cp.size()
               << ",\"cp_total\":" << known_map.total_cp_objects
               << ",\"time_to_first_cp\":" << first_cp
-              << ",\"time_to_all_cp\":" << all_cp << "}\n" << std::flush;
+              << ",\"time_to_all_cp\":" << all_cp
+              << ",\"comm_mode\":\"" << comm_cfg.mode << "\""
+              << ",\"comm_radius\":" << comm_cfg.radius
+              << ",\"seed\":" << comm_cfg.seed
+              << ",\"between_steps\":" << int(comm_cfg.between_steps)
+              << ",\"negotiation_exchanges\":" << comm_cfg.negotiation_exchanges
+              << ",\"negotiation_cycles\":" << stats.negotiation_cycles
+              << ",\"between_step_ms\":" << stats.between_step_ms
+              << ",\"comm_cycles\":" << stats.comm_cycles
+              << ",\"comm_messages_attempted\":" << stats.comm_messages_attempted
+              << ",\"comm_messages_delivered\":" << stats.comm_messages_delivered
+              << ",\"comm_delivery_ratio\":";
+    if (stats.comm_messages_attempted)
+        std::cout << static_cast<double>(stats.comm_messages_delivered) / stats.comm_messages_attempted;
+    else
+        std::cout << "null";
+    std::cout << "}\n" << std::flush;
 }
 
 int main() {
     int width, height, num_drones, ui_fov, camera_fov;
     int sar_en, sar_rtl_flag, cp_en, cp_coords_flag, cp_rtl_flag;
-    if (!(std::cin >> width >> height >> num_drones >> ui_fov >> camera_fov
-                   >> sar_en >> sar_rtl_flag >> cp_en >> cp_coords_flag >> cp_rtl_flag)) {
-        return 0;
+    CommConfig comm_cfg;
+    std::string header;
+    std::getline(std::cin, header);
+    std::istringstream setup(header);
+    if (!(setup >> width >> height >> num_drones >> ui_fov >> camera_fov
+          >> sar_en >> sar_rtl_flag >> cp_en >> cp_coords_flag >> cp_rtl_flag)
+        || width < 1 || height < 1 || num_drones < 1) return 1;
+    if (!(setup >> std::ws).eof()) {
+        setup >> comm_cfg.mode;
+        if (!(setup >> comm_cfg.radius)) return 1;
+        int between = 1;
+        if (!(setup >> std::ws).eof()) {
+            if (!(setup >> between)) return 1;
+            if (!(setup >> comm_cfg.negotiation_exchanges) || between < 0 || between > 1 ||
+                comm_cfg.negotiation_exchanges < 0 || comm_cfg.negotiation_exchanges >= MCTS_OUTER_ITERATIONS) return 1;
+            comm_cfg.between_steps = between != 0;
+        }
     }
-
-    num_drones = std::max(1, num_drones);
+    const std::set<std::string> modes = {"100","75","50","25","0","RADIUS"};
+    if (!modes.count(comm_cfg.mode) || !std::isfinite(comm_cfg.radius) || comm_cfg.radius < 0 ||
+        !(setup >> std::ws).eof()) return 1;
+    std::set<Position> starts;
     std::vector<DroneAgent> agents;
     for (int i = 0; i < num_drones; ++i) {
         int sx, sy;
-        std::cin >> sx >> sy;
-        agents.emplace_back(i, Position{sx, sy}, width, height);
+        if (!(std::cin >> sx >> sy) || sx < 0 || sy < 0 || sx >= width || sy >= height ||
+            !starts.insert({sx, sy}).second) return 1;
+        agents.emplace_back(i, Position{sx, sy}, width, height, num_drones, ui_fov, camera_fov, sar_en != 0, sar_rtl_flag != 0, cp_en != 0, cp_coords_flag != 0, cp_rtl_flag != 0);
     }
 
     Environment true_map(width, height, 0, ui_fov, camera_fov);
@@ -2441,7 +2657,7 @@ int main() {
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             int tile;
-            std::cin >> tile;
+            if (!(std::cin >> tile) || (starts.count({x,y}) && Environment::isOpaqueTile(tile))) return 1;
             true_map.setTile(x, y, tile);
             if (tile == 3 && known_map.sar_enabled) {
                 known_map.total_sar_objects++;
@@ -2464,7 +2680,21 @@ int main() {
 
     std::cout << "MAP LOADED. STARTING OPTIMIZED DEC-MCTS LOOP WITH " << num_drones << " DRONES...\n" << std::flush;
 
+    auto observeLocal = [&](DroneAgent& ag) {
+        const Position pos = ag.drone_pos;
+        auto walls = ag.local_map.updateLidarFOV(pos.x, pos.y, true_map.grid);
+        ag.local_tsdf.updateTSDF(walls);
+        ag.local_map.observePhysicalCameraFOV(pos.x, pos.y, true_map.grid, false);
+        ag.local_map.invalidateAllCellCaches();
+        ag.local_map.rebuildFrontiers(ag.local_tsdf);
+    };
+    const auto initial_checkpoints = known_map.known_uncollected_cp;
     for (auto& ag : agents) {
+        ag.local_map.total_cp_objects = known_map.total_cp_objects;
+        ag.local_map.total_sar_objects = known_map.total_sar_objects;
+        ag.local_map.known_uncollected_cp = initial_checkpoints;
+        ag.local_map.visits[ag.drone_pos.y][ag.drone_pos.x] = 1;
+        observeLocal(ag);
         std::vector<Position> init_walls = known_map.updateLidarFOV(ag.drone_pos.x, ag.drone_pos.y, true_map.grid);
         tsdf.updateTSDF(init_walls);
         known_map.observePhysicalCameraFOV(ag.drone_pos.x, ag.drone_pos.y, true_map.grid);
@@ -2477,21 +2707,91 @@ int main() {
     }
     known_map.invalidateAllCellCaches();
     tsdf.TSDFToVisualiser();
-    known_map.rebuildFrontiers(tsdf, &true_map.grid);
+    known_map.rebuildFrontiers(tsdf);
     size_t previous_sar_count = known_map.discovered_sar.size();
     size_t previous_cp_count = known_map.discovered_cp.size();
 
-    bool global_rtl_active = false;
-    std::mt19937 sim_gen(std::random_device{}());
+    bool exploration_finished = false;
+    comm_cfg.seed = std::random_device{}();
+    if (const char* seed_text = std::getenv("DRONE_SEED")) {
+        std::istringstream seed_input(seed_text);
+        if (!(seed_input >> comm_cfg.seed) || !(seed_input >> std::ws).eof()) return 1;
+    }
+    std::mt19937 link_gen(comm_cfg.seed);
+    for (auto& ag : agents) {
+        std::seed_seq seed{comm_cfg.seed, static_cast<unsigned>(ag.id), 1u};
+        ag.planner_rng.seed(seed);
+    }
     const double safe_clearance = std::max(1.0, static_cast<double>(camera_fov - 1.0));
+
+    auto exchange = [&](const std::vector<int>& negotiating) {
+        ++run_stats.comm_cycles;
+        if (comm_cfg.mode == "0" || num_drones == 1) {
+            run_stats.comm_messages_attempted += num_drones * (num_drones - 1);
+            return;
+        }
+        std::vector<CommPackage> packages(num_drones);
+        for (int i = 0; i < num_drones; ++i) {
+            const DroneAgent& src = agents[i];
+            CommPackage& pkg = packages[i];
+            pkg.sender_id = src.id;
+            pkg.pos = src.drone_pos;
+            pkg.current_plan.assign(src.current_plan.begin(), src.current_plan.end());
+            pkg.committed_sequence.path = pkg.current_plan;
+            pkg.committed_sequence.precomputeFootprints(src.local_map, src.local_tsdf);
+            pkg.own_visits = src.flat_own_visits;
+            if (std::find(negotiating.begin(), negotiating.end(), i) != negotiating.end())
+                pkg.sparse_domain = src.sparse_domain;
+            pkg.winning_expected_utility = src.winning_expected_utility;
+            pkg.grid = src.local_map.grid;
+            pkg.camera_observations = src.local_map.camera_observations;
+            pkg.discovered_sar = src.local_map.discovered_sar;
+            pkg.discovered_cp = src.local_map.discovered_cp;
+            pkg.known_uncollected_cp = src.local_map.known_uncollected_cp;
+        }
+        auto reach = sampleDirectLinks(agents, comm_cfg, link_gen);
+        for (int rx = 0; rx < num_drones; ++rx) {
+            for (int tx = 0; tx < num_drones; ++tx) {
+                if (tx == rx) continue;
+                ++run_stats.comm_messages_attempted;
+                if (reach[tx][rx]) {
+                    applyCommPackage(agents[rx], packages[tx]);
+                    ++run_stats.comm_messages_delivered;
+                }
+            }
+        }
+    };
 
     for (int game_step = 0; game_step < max_game_steps; ++game_step) {
 
         std::vector<Position> current_positions;
         for (const auto& ag : agents) current_positions.push_back(ag.drone_pos);
 
-        if (!global_rtl_active && known_map.shouldTriggerRTL(current_positions, tsdf)) {
-            global_rtl_active = true;
+        // Motion beliefs are valid for their publication step; merged map knowledge persists.
+        for (auto& ag : agents)
+            for (auto& belief : ag.teammate_beliefs) belief.has_received = false;
+        bool parked = std::all_of(agents.begin(), agents.end(), [](const DroneAgent& ag) {
+            return ag.rtl_active && ag.drone_pos == ag.home_pos;
+        });
+        if (comm_cfg.between_steps && !parked) {
+            auto start = std::chrono::steady_clock::now();
+            exchange({});
+            run_stats.between_step_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        }
+        for (auto& ag : agents) {
+            if (ag.rtl_active || !ag.local_map.shouldTriggerRTL({ag.drone_pos}, ag.local_tsdf)) continue;
+            ag.rtl_active = true;
+            ag.pending_hover_at_path_end = false;
+            ag.current_plan.clear();
+            ag.best_full_plan.clear();
+            ag.sparse_domain.clear();
+            ag.mcts_root.reset();
+        }
+        bool all_returning = std::all_of(agents.begin(), agents.end(),
+                                         [](const DroneAgent& ag) { return ag.rtl_active; });
+        if (all_returning && !exploration_finished) {
+            exploration_finished = true;
             if (run_stats.exploration_steps < 0) {
                 run_stats.exploration_steps = game_step;
                 run_stats.exploration_visits = known_map.visits;
@@ -2504,17 +2804,8 @@ int main() {
             std::cout << "FRONTIERS \n" << std::flush;
             std::cout << "MISSION COMPLETE. ALL UAVS RETURNING TO LAUNCH.\n" << std::flush;
 
-            for (auto& ag : agents) {
-                ag.rtl_active = true;
-                ag.current_plan.clear();
-                ag.best_full_plan.clear();
-                ag.sparse_domain.clear();
-                ag.mcts_root.reset();
-                ag.rtl_path = calculateAStar(ag.drone_pos, ag.home_pos, known_map, tsdf);
-            }
         }
-
-        bool all_home = global_rtl_active;
+        bool all_home = all_returning;
         for (const auto& ag : agents) {
             if (ag.drone_pos != ag.home_pos) {
                 all_home = false;
@@ -2525,18 +2816,38 @@ int main() {
             for (const auto& ag : agents) {
                 std::cout << "ASTAR_PATH " << ag.id << " \n" << std::flush;
             }
-            emitStats("DONE", game_step, known_map, agents, tsdf, run_stats);
+            emitStats("DONE", game_step, known_map, comm_cfg, agents, tsdf, run_stats);
             std::cout << "DONE\n" << std::flush;
             break;
         }
 
+        // Each lidar scan uses the same pre-move positions and expires after this tick.
+        std::vector<std::set<Position>> occupied(num_drones);
+        for (const auto& ag : agents) {
+            const Position start = current_positions[ag.id];
+            for (int id = 0; id < num_drones; ++id) {
+                if (id == ag.id) continue;
+                Position other = current_positions[id];
+                if (std::hypot(other.x - start.x, other.y - start.y) <= ag.local_map.getLidarFovRadius() &&
+                    true_map.hasLineOfSight(start.x, start.y, other.x, other.y, true_map.grid)) {
+                    occupied[ag.id].insert(other);
+                }
+            }
+        }
+
         // --- PHASE 1: PLANNING ---
-        if (global_rtl_active) {
+        {
             for (auto& ag : agents) {
-                if (ag.drone_pos == ag.home_pos) continue;
+                if (!ag.rtl_active) continue;
+                if (ag.drone_pos == ag.home_pos) {
+                    std::cout << "ASTAR_PATH " << ag.id << "\n";
+                    continue;
+                }
                 if (ag.current_plan.empty()) {
-                    if (ag.rtl_path.empty()) {
-                        ag.rtl_path = calculateAStar(ag.drone_pos, ag.home_pos, known_map, tsdf);
+                    const auto& obstacles = occupied[ag.id];
+                    if (ag.rtl_path.empty() || std::any_of(ag.rtl_path.begin(), ag.rtl_path.end(),
+                            [&](Position p) { return obstacles.count(p) != 0; })) {
+                        ag.rtl_path = calculateAStar(ag.drone_pos, ag.home_pos, ag.local_map, ag.local_tsdf, obstacles);
                     }
                     if (!ag.rtl_path.empty()) {
                         ag.current_plan.push_back(ag.rtl_path.front());
@@ -2549,63 +2860,60 @@ int main() {
                 }
                 std::cout << "\n" << std::flush;
             }
-        } else {
+        }
+        {
             std::vector<int> drones_needing_plan;
             for (const auto& ag : agents) {
-                if (ag.current_plan.empty()) {
+                if (!ag.rtl_active && ag.current_plan.empty()) {
                     drones_needing_plan.push_back(ag.id);
                 }
             }
 
             if (!drones_needing_plan.empty()) {
                 auto planning_start = std::chrono::steady_clock::now();
-                runDecMCTSForSwarm(drones_needing_plan, agents, known_map, tsdf, sim_gen, 10, 60, 8, 10, K_CHAIN_STEPS);
+                runDecMCTSForSwarm(drones_needing_plan, agents, [&] {
+                    exchange(drones_needing_plan);
+                    ++run_stats.negotiation_cycles;
+                }, comm_cfg.negotiation_exchanges, 10, 60, 8, 10, K_CHAIN_STEPS);
                 auto planning_end = std::chrono::steady_clock::now();
+                auto capture = [&](DroneAgent& ag) {
+                    ag.display_origin = ag.drone_pos;
+                    ag.display_best = ag.best_full_plan;
+                    ag.display_candidates.clear();
+                    for (const auto& seq : ag.sparse_domain) ag.display_candidates.push_back(seq.path);
+                };
+                for (int id : drones_needing_plan) capture(agents[id]);
                 run_stats.total_planning_ms += std::chrono::duration<double, std::milli>(planning_end - planning_start).count();
                 ++run_stats.planning_calls;
 
+                // Keep visualizer frontier overlay fed from active/local frontiers
+                std::set<Position> combined_frontiers;
+                for (const auto& ag : agents) {
+                    for (const auto& f : ag.local_map.active_frontiers) {
+                        combined_frontiers.insert(f);
+                    }
+                }
                 std::cout << "FRONTIERS ";
-                for (const auto& frontier : known_map.active_frontiers) {
+                for (const auto& frontier : combined_frontiers) {
                     std::cout << frontier.x << " " << frontier.y << " ";
                 }
                 std::cout << "\n" << std::flush;
             }
         }
 
-        // --- PHASE 2: EXECUTION & COLLISION-FREE SYMMETRIC DECONFLICTION ---
-        std::vector<int> exec_order(num_drones);
-        for (int i = 0; i < num_drones; ++i) exec_order[i] = i;
-        std::sort(exec_order.begin(), exec_order.end(), [&](int a, int b) {
-            return agents[a].winning_expected_utility > agents[b].winning_expected_utility;
-        });
-
-        std::set<Position> reserved_next_tiles;
-        std::vector<std::pair<Position, Position>> reserved_transitions;
-
-        for (const auto& ag : agents) {
-            if (global_rtl_active && ag.drone_pos == ag.home_pos) {
-                reserved_next_tiles.insert(ag.drone_pos);
-            }
-        }
-
-// Replace from: for (size_t order_idx = 0; order_idx < exec_order.size(); ++order_idx)
-        // Down to:      for (const auto& ag : agents) { if (!global_rtl_active) ...
-        for (size_t order_idx = 0; order_idx < exec_order.size(); ++order_idx) {
-            int id = exec_order[order_idx];
-            DroneAgent& ag = agents[id];
-
-            if (global_rtl_active && ag.drone_pos == ag.home_pos) {
-                continue;
-            }
-
-            std::set<Position> blocked_tiles = reserved_next_tiles;
+        // Execute using only the occupied cells from this tick’s local scan.
+        for (auto& ag : agents) {
+            if (ag.rtl_active && ag.drone_pos == ag.home_pos) continue;
+            const auto& local = ag.local_map;
+            const auto& distance_map = ag.local_tsdf;
+            const auto& blocked_tiles = occupied[ag.id];
             Position chosen_next = ag.drone_pos;
             bool step_valid = false;
             bool is_hover = false;
             bool reached_truncated_corridor_end = false;
 
             // CASE 1: Execute the scheduled 1-frame hover at the end of a truncated 1-tile corridor path
-            if (!global_rtl_active && ag.pending_hover_at_path_end) {
+            if (!ag.rtl_active && ag.pending_hover_at_path_end) {
                 ag.pending_hover_at_path_end = false;
                 ag.current_plan.clear();
                 ag.best_full_plan.clear();
@@ -2621,22 +2929,14 @@ int main() {
             // CASE 2: Normal plan execution
             if (!step_valid && !ag.current_plan.empty()) {
                 Position candidate = ag.current_plan.front();
-                const auto legal_moves = known_map.getLegalMoves(ag.drone_pos.x, ag.drone_pos.y, true, tsdf);
+                const auto legal_moves = local.getLegalMoves(ag.drone_pos.x, ag.drone_pos.y, true, distance_map);
                 bool move_is_legal = std::find(legal_moves.begin(), legal_moves.end(), candidate) != legal_moves.end();
 
                 bool tile_conflict = blocked_tiles.count(candidate) > 0;
-                bool swap_conflict = false;
-                for (const auto& tr : reserved_transitions) {
-                    if (tr.first == candidate && tr.second == ag.drone_pos) {
-                        swap_conflict = true;
-                        break;
-                    }
-                }
-
-                if (move_is_legal && !tile_conflict && !swap_conflict) {
+                if (move_is_legal && !tile_conflict) {
                     // Check if taking this step consumes the VERY LAST step of a truncated global path
                     // AND no other longer candidate paths exist in sparse_domain
-                    if (!global_rtl_active &&
+                    if (!ag.rtl_active &&
                         ag.best_full_plan.size() == 1 &&
                         ag.best_full_plan.front() == candidate) {
 
@@ -2648,12 +2948,12 @@ int main() {
                         if (max_other_sparse_len <= 1) {
                             int mdx = candidate.x - ag.drone_pos.x;
                             int mdy = candidate.y - ag.drone_pos.y;
-                            const auto target_legal = known_map.getLegalMoves(candidate.x, candidate.y, true, tsdf);
+                            const auto target_legal = local.getLegalMoves(candidate.x, candidate.y, true, distance_map);
 
                             // Check if the destination tile is in a 1-tile-wide corridor, blind turn, or dead end
-                            bool left_wall_or_fog  = !known_map.isSafe(candidate.x - mdy, candidate.y + mdx, true);
-                            bool right_wall_or_fog = !known_map.isSafe(candidate.x + mdy, candidate.y - mdx, true);
-                            bool front_wall_or_fog = !known_map.isSafe(candidate.x + mdx, candidate.y + mdy, true);
+                            bool left_wall_or_fog  = !local.isSafe(candidate.x - mdy, candidate.y + mdx, true);
+                            bool right_wall_or_fog = !local.isSafe(candidate.x + mdy, candidate.y - mdx, true);
+                            bool front_wall_or_fog = !local.isSafe(candidate.x + mdx, candidate.y + mdy, true);
 
                             if (target_legal.size() <= 2 ||
                                 (left_wall_or_fog && right_wall_or_fog) ||
@@ -2670,20 +2970,12 @@ int main() {
                     ag.current_plan.clear();
                     ag.best_full_plan.clear();
                     ag.sparse_domain.clear();
-                    if (global_rtl_active) {
-                        std::set<Position> rtl_obs = blocked_tiles;
-                        for (size_t j = order_idx + 1; j < exec_order.size(); ++j) {
-                            rtl_obs.insert(agents[exec_order[j]].drone_pos);
-                        }
-                        ag.rtl_path = calculateAStar(ag.drone_pos, ag.home_pos, known_map, tsdf, rtl_obs);
+                    if (ag.rtl_active) {
+                        ag.rtl_path = calculateAStar(ag.drone_pos, ag.home_pos, local, distance_map, blocked_tiles);
                         if (!ag.rtl_path.empty()) {
                             Position alt = ag.rtl_path.front();
                             ag.rtl_path.erase(ag.rtl_path.begin());
-                            bool alt_swap = false;
-                            for (const auto& tr : reserved_transitions) {
-                                if (tr.first == alt && tr.second == ag.drone_pos) alt_swap = true;
-                            }
-                            if (blocked_tiles.count(alt) == 0 && !alt_swap) {
+                            if (blocked_tiles.count(alt) == 0) {
                                 chosen_next = alt;
                                 step_valid = true;
                             }
@@ -2694,11 +2986,12 @@ int main() {
 
             // CASE 3: Fallback move selection (NEVER hovers in 3-tile corridors or open space!)
             if (!step_valid) {
+                ag.rtl_path.clear();
                 ag.current_plan.clear();
                 ag.best_full_plan.clear();
                 ag.sparse_domain.clear();
 
-                const auto legal_moves = known_map.getLegalMoves(ag.drone_pos.x, ag.drone_pos.y, true, tsdf);
+                const auto legal_moves = local.getLegalMoves(ag.drone_pos.x, ag.drone_pos.y, true, distance_map);
                 double best_fallback_score = -std::numeric_limits<double>::infinity();
                 int in_dx = (ag.prev_pos.x != -1) ? (ag.drone_pos.x - ag.prev_pos.x) : 0;
                 int in_dy = (ag.prev_pos.y != -1) ? (ag.drone_pos.y - ag.prev_pos.y) : 0;
@@ -2707,37 +3000,28 @@ int main() {
 
                 // Filter fallback moves through the kinematic cone first so fallback never yanks >90 deg in open space
                 std::vector<Position> cone_Check = filterKinematicConeMoves(
-                    ag.drone_pos.x, ag.drone_pos.y, in_dx, in_dy, legal_moves, tsdf, safe_clearance);
+                    ag.drone_pos.x, ag.drone_pos.y, in_dx, in_dy, legal_moves, distance_map, safe_clearance);
                 const auto& pool = !cone_Check.empty() ? cone_Check : legal_moves;
 
                 for (const auto& m : pool) {
                     if (blocked_tiles.count(m) > 0) continue;
-                    bool swap_c = false;
-                    for (const auto& tr : reserved_transitions) {
-                        if (tr.first == m && tr.second == ag.drone_pos) {
-                            swap_c = true;
-                            break;
-                        }
-                    }
-                    if (swap_c) continue;
-
                     double s = computeKinematicSmoothness(in2_dx, in2_dy, in_dx, in_dy, m.x - ag.drone_pos.x, m.y - ag.drone_pos.y);
 
-                    double m_tsdf = tsdf.getTSDFValue(m.x, m.y);
+                    double m_tsdf = distance_map.getTSDFValue(m.x, m.y);
                     if (m_tsdf < safe_clearance) {
                         double def = safe_clearance - m_tsdf;
                         s -= 1100.0 * def * def;
                     }
-                    s -= tsdf.getLateralCenteringPenalty(ag.drone_pos.x, ag.drone_pos.y, m.x, m.y, safe_clearance, 500.0);
+                    s -= distance_map.getLateralCenteringPenalty(ag.drone_pos.x, ag.drone_pos.y, m.x, m.y, safe_clearance, 500.0);
 
-                    if (global_rtl_active) {
+                    if (ag.rtl_active) {
                         s += 500.0 * (calculateHeuristic(ag.drone_pos, ag.home_pos) - calculateHeuristic(m, ag.home_pos))
                            - 100.0 * ag.flat_own_visits[m.y * width + m.x];
                     } else {
                         s += -300.0 * ag.flat_own_visits[m.y * width + m.x]
-                           + 800.0 * (known_map.getDistanceToNearestUncovered(ag.drone_pos.x, ag.drone_pos.y) -
-                                      known_map.getDistanceToNearestUncovered(m.x, m.y))
-                           + known_map.bias(ag.drone_pos.x, ag.drone_pos.y, m.x, m.y, 1000.0);
+                           + 800.0 * (local.getDistanceToNearestUncovered(ag.drone_pos.x, ag.drone_pos.y) -
+                                      local.getDistanceToNearestUncovered(m.x, m.y))
+                           + local.bias(ag.drone_pos.x, ag.drone_pos.y, m.x, m.y, 1000.0);
                     }
                     if (m == ag.prev_pos) s -= 800.0;
                     if (m == ag.prev2_pos) s -= 500.0;
@@ -2751,8 +3035,7 @@ int main() {
 
             Position old_pos = ag.drone_pos;
             Position old_prev_pos = ag.prev_pos;
-            reserved_next_tiles.insert(chosen_next);
-            reserved_transitions.push_back({ag.drone_pos, chosen_next});
+            is_hover = chosen_next == old_pos;
 
             if (is_hover) {
                 // 1-frame hover resets velocity vectors so the next turn plans 360-deg freely around the corner
@@ -2767,22 +3050,22 @@ int main() {
             if (!ag.best_full_plan.empty() && ag.best_full_plan.front() == chosen_next) {
                 ag.best_full_plan.erase(ag.best_full_plan.begin());
             }
-            for (auto& cand : ag.sparse_domain) {
-                if (!cand.path.empty() && cand.path.front() == chosen_next) {
-                    cand.path.erase(cand.path.begin());
-                }
-            }
+            ag.sparse_domain.erase(std::remove_if(ag.sparse_domain.begin(), ag.sparse_domain.end(),
+                [&](const CandidateSequence& seq) {
+                    return seq.path.empty() || seq.path.front() != chosen_next;
+                }), ag.sparse_domain.end());
+            for (auto& seq : ag.sparse_domain) seq.path.erase(seq.path.begin());
 
             if (ag.mcts_root && !is_hover) {
                 ag.mcts_root = ag.mcts_root->extractChild(ag.drone_pos);
             }
 
-            if (!global_rtl_active) {
+            if (!ag.rtl_active) {
                 if (!is_hover) {
                 double move_length = (chosen_next.x != old_pos.x && chosen_next.y != old_pos.y) ? 1.41421356 : 1.0;
                 ++run_stats.total_moves;
                 run_stats.total_swarm_distance += move_length;
-                double clearance = tsdf.getTSDFValue(chosen_next.x, chosen_next.y);
+                double clearance = distance_map.getTSDFValue(chosen_next.x, chosen_next.y);
                 run_stats.tsdf_sum += clearance;
                 run_stats.min_tsdf = std::min(run_stats.min_tsdf, clearance);
                 if (clearance < safe_clearance) ++run_stats.tsdf_violation_steps;
@@ -2802,6 +3085,7 @@ int main() {
                 }
                 ag.flat_own_visits[chosen_next.y * width + chosen_next.x] += 1;
                 int& visits = known_map.visits[chosen_next.y][chosen_next.x];
+                ++ag.local_map.visits[chosen_next.y][chosen_next.x];
                 if (visits == 0) ++run_stats.unique_visited_tiles;
                 ++visits;
                 ++run_stats.total_tile_visits;
@@ -2821,15 +3105,23 @@ int main() {
             }
         }
 
+        for (size_t a = 0; a < agents.size(); ++a) {
+            for (size_t b = a + 1; b < agents.size(); ++b) {
+                recordMovePair(current_positions[a], agents[a].drone_pos,
+                               current_positions[b], agents[b].drone_pos, run_stats);
+            }
+        }
+
         bool any_new_walls = false;
         for (auto& ag : agents) {
+            observeLocal(ag);
             std::vector<Position> new_walls = known_map.updateLidarFOV(ag.drone_pos.x, ag.drone_pos.y, true_map.grid);
             if (!new_walls.empty()) {
                 tsdf.updateTSDF(new_walls);
                 any_new_walls = true;
             }
             known_map.observePhysicalCameraFOV(ag.drone_pos.x, ag.drone_pos.y, true_map.grid);
-            if (!global_rtl_active) {
+            if (!ag.rtl_active) {
                 recordRealOverlapForDrone(ag.id, ag.drone_pos, known_map, true_map.grid, run_stats);
             }
         }
@@ -2838,7 +3130,7 @@ int main() {
             known_map.invalidateAllCellCaches();
             tsdf.TSDFToVisualiser();
         }
-        known_map.rebuildFrontiers(tsdf, &true_map.grid);
+        known_map.rebuildFrontiers(tsdf);
 
         if (known_map.discovered_sar.size() > previous_sar_count) {
             for (size_t count = previous_sar_count; count < known_map.discovered_sar.size(); ++count) {
@@ -2854,8 +3146,8 @@ int main() {
         }
 
         for (auto& ag : agents) {
-            if (ag.mcts_root && any_new_walls) {
-                ag.mcts_root->pruneInvalidNodes(known_map, tsdf);
+            if (ag.mcts_root) {
+                ag.mcts_root->pruneInvalidNodes(ag.local_map, ag.local_tsdf);
             }
 
             // Skip plan validation/abort if a 1-frame corridor hover is queued for next step
@@ -2863,7 +3155,7 @@ int main() {
                 continue;
             }
 
-            if (!global_rtl_active && !ag.current_plan.empty()) {
+            if (!ag.rtl_active && !ag.current_plan.empty()) {
                 const std::vector<Position>* evaluation_path = &ag.best_full_plan;
                 std::vector<Position> fallback_path;
                 if (evaluation_path->empty()) {
@@ -2873,14 +3165,14 @@ int main() {
                 Position last_planned = evaluation_path->back();
                 int total_chain_new = 0;
                 for (const auto& step_pos : *evaluation_path) {
-                    Environment::SensorObservation cam_est = known_map.estimateCameraFOV(step_pos.x, step_pos.y, tsdf);
+                    Environment::SensorObservation cam_est = ag.local_map.estimateCameraFOV(step_pos.x, step_pos.y, ag.local_tsdf);
                     total_chain_new += cam_est.newly_covered + cam_est.known_cp_covered;
-                    total_chain_new += known_map.estimateLidarFOV(step_pos.x, step_pos.y, tsdf).newly_covered;
+                    total_chain_new += ag.local_map.estimateLidarFOV(step_pos.x, step_pos.y, ag.local_tsdf).newly_covered;
                 }
 
-                double dist_now = known_map.getDistanceToNearestUncovered(ag.drone_pos.x, ag.drone_pos.y);
-                double dist_end = known_map.getDistanceToNearestUncovered(last_planned.x, last_planned.y);
-                double cp_bias_chain = known_map.bias(ag.drone_pos.x, ag.drone_pos.y, last_planned.x, last_planned.y, 1.0);
+                double dist_now = ag.local_map.getDistanceToNearestUncovered(ag.drone_pos.x, ag.drone_pos.y);
+                double dist_end = ag.local_map.getDistanceToNearestUncovered(last_planned.x, last_planned.y);
+                double cp_bias_chain = ag.local_map.bias(ag.drone_pos.x, ag.drone_pos.y, last_planned.x, last_planned.y, 1.0);
 
                 if (total_chain_new == 0 && dist_end > dist_now + 1.5 && cp_bias_chain <= 0.0) {
                     ag.current_plan.clear();
@@ -2891,9 +3183,9 @@ int main() {
 
             Position check_curr = ag.drone_pos;
             for (const auto& upcoming : ag.current_plan) {
-                const auto step_legal = known_map.getLegalMoves(check_curr.x, check_curr.y, true, tsdf);
+                const auto step_legal = ag.local_map.getLegalMoves(check_curr.x, check_curr.y, true, ag.local_tsdf);
                 if (std::find(step_legal.begin(), step_legal.end(), upcoming) == step_legal.end() ||
-                    known_map.grid[upcoming.y][upcoming.x] == 1) {
+                    ag.local_map.grid[upcoming.y][upcoming.x] == 1) {
                     ag.current_plan.clear();
                     ag.best_full_plan.clear();
                     ag.sparse_domain.clear();
@@ -2904,23 +3196,24 @@ int main() {
         }
 
         for (const auto& ag : agents) {
-            if (!global_rtl_active) {
+            if (!ag.rtl_active) {
                 std::cout << "PATH " << ag.id << " ";
                 for (const auto& step : ag.current_plan) {
                     std::cout << step.x << " " << step.y << " ";
                 }
                 std::cout << "\n" << std::flush;
 
+                std::cout << "PLAN_ORIGIN " << ag.id << " " << ag.display_origin.x << " " << ag.display_origin.y << "\n";
                 std::cout << "BEST_PATH " << ag.id << " ";
-                for (const auto& step : ag.best_full_plan) {
+                for (const auto& step : ag.display_best) {
                     std::cout << step.x << " " << step.y << " ";
                 }
                 std::cout << "\n" << std::flush;
 
                 std::cout << "SPARSE_PATHS " << ag.id << " ";
-                for (size_t k = 0; k < ag.sparse_domain.size(); ++k) {
+                for (size_t k = 0; k < ag.display_candidates.size(); ++k) {
                     if (k > 0) std::cout << "| ";
-                    for (const auto& step : ag.sparse_domain[k].path) {
+                    for (const auto& step : ag.display_candidates[k]) {
                         std::cout << step.x << " " << step.y << " ";
                     }
                 }
@@ -2929,7 +3222,7 @@ int main() {
             std::cout << "MOVE " << ag.id << " " << ag.drone_pos.x << " " << ag.drone_pos.y << "\n" << std::flush;
         }
 
-                if (!global_rtl_active) {
+                if (!all_returning) {
                         std::cout << "METRIC " << game_step + 1 << " "
               << countLidarCoveredTiles(known_map) << " "
               << countCameraCoveredTiles(known_map) << " "
@@ -2940,7 +3233,7 @@ int main() {
           }
 
         if (game_step == max_game_steps - 1) {
-            emitStats("STUCK", max_game_steps, known_map, agents, tsdf, run_stats);
+            emitStats("STUCK", max_game_steps, known_map, comm_cfg, agents, tsdf, run_stats);
             std::cout << "STUCK\n" << std::flush;
         }
     }
